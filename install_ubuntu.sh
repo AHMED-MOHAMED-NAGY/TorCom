@@ -37,6 +37,7 @@ cat > "${DESKTOP_DIR}/toronion-desktop.desktop" <<EOF
 Name=TorOnion Desktop
 Comment=Decentralized Zero-Knowledge Tor v3 P2P Messenger
 Exec=${SCRIPT_DIR}/run.sh
+Icon=${SCRIPT_DIR}/toronion/assets/logo.png
 Terminal=false
 Type=Application
 Categories=Network;InstantMessaging;

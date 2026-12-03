@@ -52,6 +52,7 @@ class TorDiagnosticsDrawer(QFrame):
 
         self._toggle_btn = QPushButton("Start Tor")
         self._toggle_btn.setObjectName("PrimaryBtn")
+        self._toggle_btn.setStyleSheet("font-size: 12.5px; padding: 6px 12px;")
         self._toggle_btn.clicked.connect(self._on_toggle)
         status_row.addWidget(self._toggle_btn)
         layout.addLayout(status_row)
@@ -59,6 +60,7 @@ class TorDiagnosticsDrawer(QFrame):
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
+        self._progress.setFixedHeight(8)
         self._progress.setTextVisible(False)
         layout.addWidget(self._progress)
 
@@ -69,25 +71,29 @@ class TorDiagnosticsDrawer(QFrame):
         )
         layout.addWidget(self._summary_lbl)
 
-        # Ports & Vault info card
+        # Ports & Vault info card (use #InfoCard so border does not cascade to child QLabels)
         self._info_card = QFrame()
+        self._info_card.setObjectName("InfoCard")
         info_layout = QVBoxLayout(self._info_card)
         info_layout.setContentsMargins(10, 8, 10, 8)
-        info_layout.setSpacing(4)
+        info_layout.setSpacing(6)
 
         self._ports_lbl = QLabel("SOCKS5: —  |  Ctrl: —  |  P2P: —")
+        self._ports_lbl.setWordWrap(True)
         info_layout.addWidget(self._ports_lbl)
 
         self._vault_lbl = QLabel("Vault: SQLCipher AES-256 • Argon2id")
+        self._vault_lbl.setWordWrap(True)
         info_layout.addWidget(self._vault_lbl)
 
         onion_row = QHBoxLayout()
+        onion_row.setSpacing(6)
         self._onion_lbl = QLabel("Onion: not active")
         onion_row.addWidget(self._onion_lbl, 1)
 
         self._copy_onion_btn = QPushButton("Copy")
-        self._copy_onion_btn.setFixedWidth(54)
         self._copy_onion_btn.setEnabled(False)
+        self._copy_onion_btn.setStyleSheet("font-size: 11.5px; padding: 4px 10px;")
         self._copy_onion_btn.clicked.connect(self._copy_onion)
         onion_row.addWidget(self._copy_onion_btn)
         info_layout.addLayout(onion_row)
@@ -103,41 +109,58 @@ class TorDiagnosticsDrawer(QFrame):
         queue_row.addWidget(self._queue_lbl, 1)
 
         self._flush_btn = QPushButton("Retry Now")
+        self._flush_btn.setStyleSheet("font-size: 12px; padding: 5px 12px;")
         self._flush_btn.clicked.connect(self.flush_queue_clicked.emit)
         queue_row.addWidget(self._flush_btn)
         layout.addLayout(queue_row)
 
-        # Rolling Tor Console Logs
-        logs_title = QLabel("Control Port & HS_DESC Console (Last 100 lines)")
-        logs_title.setStyleSheet(
-            f"font-size: 11.5px; font-weight: 600; color: {COLORS['text_secondary']}; background: transparent;"
-        )
-        layout.addWidget(logs_title)
+        # Collapsible Tor Console Logs (hidden until clicked)
+        self._logs_toggle_btn = QPushButton("▶ Show Console Logs")
+        self._logs_toggle_btn.setCheckable(True)
+        self._logs_toggle_btn.setChecked(False)
+        self._logs_toggle_btn.setStyleSheet("font-size: 12px; padding: 6px 10px; text-align: left;")
+        self._logs_toggle_btn.clicked.connect(self._toggle_logs)
+        layout.addWidget(self._logs_toggle_btn)
 
         self._log_view = QPlainTextEdit()
         self._log_view.setReadOnly(True)
         self._log_view.setMaximumBlockCount(120)
+        self._log_view.setVisible(False)
         layout.addWidget(self._log_view, 1)
+
+        self._bottom_spacer = QWidget()
+        self._bottom_spacer.setStyleSheet("background: transparent;")
+        layout.addWidget(self._bottom_spacer, 1)
 
         self._is_running = False
         self.apply_theme()
 
+    def _toggle_logs(self, checked: bool) -> None:
+        self._log_view.setVisible(checked)
+        self._bottom_spacer.setVisible(not checked)
+        if checked:
+            self._logs_toggle_btn.setText("▼ Hide Console Logs")
+        else:
+            self._logs_toggle_btn.setText("▶ Show Console Logs")
+
     def apply_theme(self) -> None:
         self._info_card.setStyleSheet(
-            f"QFrame {{ background-color: {COLORS['bg_deep']}; "
+            f"QFrame#InfoCard {{ background-color: {COLORS['bg_deep']}; "
             f"border: 1px solid {COLORS['border_subtle']}; border-radius: 10px; }}"
         )
         self._ports_lbl.setStyleSheet(
-            f"font-family: monospace; font-size: 11px; color: {COLORS['text_primary']}; background: transparent;"
+            f"font-family: monospace; font-size: 11px; color: {COLORS['text_primary']}; "
+            f"background: transparent; border: none;"
         )
         self._vault_lbl.setStyleSheet(
-            f"font-size: 11px; color: {COLORS['green']}; background: transparent;"
+            f"font-size: 11px; color: {COLORS['green']}; background: transparent; border: none;"
         )
         self._onion_lbl.setStyleSheet(
-            f"font-family: monospace; font-size: 10.5px; color: {COLORS['text_secondary']}; background: transparent;"
+            f"font-family: monospace; font-size: 11px; color: {COLORS['text_secondary']}; "
+            f"background: transparent; border: none;"
         )
         self._summary_lbl.setStyleSheet(
-            f"font-size: 11.5px; color: {COLORS['text_secondary']}; background: transparent;"
+            f"font-size: 11.5px; color: {COLORS['text_secondary']}; background: transparent; border: none;"
         )
         self._log_view.setStyleSheet(
             f"font-family: monospace; font-size: 10.5px; background-color: {COLORS.get('console_bg', '#091018')}; "
@@ -204,7 +227,7 @@ class TorDiagnosticsDrawer(QFrame):
     def update_onion(self, onion: str | None) -> None:
         self._current_onion = onion
         if onion:
-            self._onion_lbl.setText(f"Onion: {onion[:22]}...onion")
+            self._onion_lbl.setText(f"Onion: {onion[:16]}...onion")
             self._onion_lbl.setToolTip(onion)
             self._copy_onion_btn.setEnabled(True)
             self._copy_onion_btn.setText("Copy")

@@ -21,7 +21,7 @@ class UIPreferences:
     accent_color: str = ""  # Empty string means use the selected theme's default accent
     font_size: int = DEFAULT_FONT_SIZE
     compact_bubbles: bool = False
-    show_tor_drawer: bool = True
+    show_tor_drawer: bool = False
     show_sidebar: bool = True
 
     def clamped_font_size(self) -> int:
@@ -41,7 +41,7 @@ def load_ui_preferences(data_dir: Path) -> UIPreferences:
             accent_color=str(raw.get("accent_color", "")),
             font_size=int(raw.get("font_size", DEFAULT_FONT_SIZE)),
             compact_bubbles=bool(raw.get("compact_bubbles", False)),
-            show_tor_drawer=bool(raw.get("show_tor_drawer", True)),
+            show_tor_drawer=bool(raw.get("show_tor_drawer", False)),
             show_sidebar=bool(raw.get("show_sidebar", True)),
         )
         prefs.font_size = prefs.clamped_font_size()

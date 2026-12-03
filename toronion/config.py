@@ -17,6 +17,11 @@ MAX_LOG_LINES = 100
 UNKNOWN_PEER_ID = "tor-peer"
 
 
+def get_logo_path() -> Path:
+    """Return the path to the bundled TorOnion logo PNG asset."""
+    return Path(__file__).resolve().parent / "assets" / "logo.png"
+
+
 def get_app_data_dir() -> Path:
     """Return the user-private data directory for TorOnion (~/.local/share/toronion on Linux)."""
     override = os.environ.get("TORONION_DATA_DIR")

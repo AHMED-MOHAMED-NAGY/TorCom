@@ -38,7 +38,7 @@ class AppearanceDialog(QDialog):
         super().__init__(parent)
         self._prefs = replace(prefs)
         self.setWindowTitle("Appearance & View Settings")
-        self.setFixedWidth(500)
+        self.setMinimumWidth(500)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -154,8 +154,9 @@ class AppearanceDialog(QDialog):
 
         # --- Keyboard & Terminal Shortcuts Cheat Sheet ---
         shortcuts_box = QFrame()
+        shortcuts_box.setObjectName("ShortcutsBox")
         shortcuts_box.setStyleSheet(
-            f"QFrame {{ background-color: {COLORS['bg_deep']}; "
+            f"QFrame#ShortcutsBox {{ background-color: {COLORS['bg_deep']}; "
             f"border: 1px solid {COLORS['border_subtle']}; border-radius: 10px; }}"
         )
         sb_layout = QVBoxLayout(shortcuts_box)
@@ -232,3 +233,4 @@ class AppearanceDialog(QDialog):
 
     def _emit(self) -> None:
         self.preferences_changed.emit(replace(self._prefs))
+        self.adjustSize()

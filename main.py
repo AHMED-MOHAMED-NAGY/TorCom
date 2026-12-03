@@ -8,9 +8,10 @@ import signal
 import sys
 
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
-from toronion.config import get_app_data_dir
+from toronion.config import get_app_data_dir, get_logo_path
 from toronion.ui.main_window import MainWindow
 from toronion.ui.preferences import load_ui_preferences
 from toronion.ui.theme import build_stylesheet
@@ -27,6 +28,10 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("TorOnion Desktop")
     app.setOrganizationName("SakaryaUniversity")
+
+    logo_path = get_logo_path()
+    if logo_path.exists():
+        app.setWindowIcon(QIcon(str(logo_path)))
 
     prefs = load_ui_preferences(get_app_data_dir())
     app.setStyleSheet(build_stylesheet(prefs))

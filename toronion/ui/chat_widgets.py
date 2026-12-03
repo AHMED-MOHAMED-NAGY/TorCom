@@ -63,10 +63,13 @@ class AvatarWidget(QLabel):
 class ContactRowWidget(QWidget):
     """Sidebar conversation list row (Telegram/WhatsApp style)."""
 
-    def __init__(self, contact: Contact, parent: QWidget | None = None) -> None:
+    def __init__(self, contact: Contact, font_size: int = 13, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.contact = contact
         self.setStyleSheet("background: transparent;")
+
+        name_px = max(11, min(17, font_size))
+        sub_px = max(10, min(14, font_size - 1))
 
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 9, 12, 9)
@@ -83,13 +86,13 @@ class ContactRowWidget(QWidget):
         top_row.setSpacing(6)
         name_lbl = QLabel(contact.alias)
         name_lbl.setStyleSheet(
-            f"font-weight: 600; font-size: 13.5px; color: {COLORS['text_primary']}; background: transparent;"
+            f"font-weight: 600; font-size: {name_px}px; color: {COLORS['text_primary']}; background: transparent;"
         )
         top_row.addWidget(name_lbl, 1)
 
         time_lbl = QLabel(format_time_short(contact.last_message_at))
         time_lbl.setStyleSheet(
-            f"font-size: 11px; color: {COLORS['text_muted']}; background: transparent;"
+            f"font-size: {max(10, sub_px - 1)}px; color: {COLORS['text_muted']}; background: transparent;"
         )
         top_row.addWidget(time_lbl)
         text_col.addLayout(top_row)
@@ -102,17 +105,17 @@ class ContactRowWidget(QWidget):
                 preview = "Incoming Month 2 messages"
             else:
                 preview = f"{contact.onion_address[:20]}..."
-        elif len(preview) > 34:
-            preview = preview[:34] + "..."
+        elif len(preview) > 30:
+            preview = preview[:30] + "..."
 
         preview_lbl = QLabel(preview)
         preview_lbl.setStyleSheet(
-            f"font-size: 12px; color: {COLORS['text_secondary']}; background: transparent;"
+            f"font-size: {sub_px}px; color: {COLORS['text_secondary']}; background: transparent;"
         )
         bottom_row.addWidget(preview_lbl, 1)
 
         if contact.pending_count > 0:
-            pending_pill = QLabel(f"🕒 {contact.pending_count}")
+            pending_pill = QLabel(f"◷ {contact.pending_count}")
             pending_pill.setStyleSheet(
                 f"background-color: #3D2E16; color: {COLORS['amber']}; "
                 f"border-radius: 9px; padding: 1px 6px; font-size: 10.5px; font-weight: 600;"
@@ -144,6 +147,7 @@ class MessageBubbleWidget(QWidget):
         outer.setContentsMargins(16, v_pad, 16, v_pad)
 
         bubble = QFrame()
+        bubble.setObjectName("MsgBubble")
         bubble.setMaximumWidth(560)
         bubble.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
 
@@ -160,7 +164,7 @@ class MessageBubbleWidget(QWidget):
             border_radius = "border-radius: 14px; border-bottom-left-radius: 4px;"
 
         bubble.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; {border_radius} "
+            f"QFrame#MsgBubble {{ background-color: {bg}; {border_radius} "
             f"border: 1px solid {COLORS['border_subtle']}; }}"
         )
 
@@ -225,7 +229,7 @@ class MessageBubbleWidget(QWidget):
         if status == MessageStatus.SENDING:
             return "↻", COLORS["amber"]
         if status == MessageStatus.PENDING:
-            return "🕒", COLORS["amber"]
+            return "◷", COLORS["amber"]
         if status == MessageStatus.FAILED:
             return "✕", COLORS["red"]
         return "", COLORS["text_muted"]
@@ -241,7 +245,7 @@ class AddContactDialog(QDialog):
         self.result_alias: str | None = None
 
         self.setWindowTitle("New Tor v3 Chat")
-        self.setFixedWidth(460)
+        self.setMinimumWidth(460)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 22, 22, 22)
@@ -326,7 +330,7 @@ class IdentityDialog(QDialog):
     def __init__(self, onion_address: str | None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("My Tor v3 Identity")
-        self.setFixedWidth(500)
+        self.setMinimumWidth(500)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)

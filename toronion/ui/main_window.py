@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QIcon, QKeyEvent, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from toronion.config import UNKNOWN_PEER_ID, get_app_data_dir
+from toronion.config import UNKNOWN_PEER_ID, get_app_data_dir, get_logo_path
 from toronion.data.models import Contact, Message, MessageStatus
 from toronion.data.vault import VaultRepository
 from toronion.tor.manager import TorManager
@@ -54,8 +54,14 @@ class ComposerTextEdit(QTextEdit):
     def __init__(self, on_enter_send, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._on_enter_send = on_enter_send
-        self.setFixedHeight(44)
+        self.setMinimumHeight(44)
+        self.setMaximumHeight(96)
         self.setPlaceholderText("Write an anonymous Tor v3 message... (Enter to send)")
+
+    def update_height_for_font(self, font_px: int) -> None:
+        target = max(44, font_px * 2 + 22)
+        self.setMinimumHeight(target)
+        self.setMaximumHeight(max(96, target + 40))
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -71,6 +77,9 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("TorOnion — Decentralized Tor v3 P2P Messenger")
+        logo_path = get_logo_path()
+        if logo_path.exists():
+            self.setWindowIcon(QIcon(str(logo_path)))
         self.resize(1220, 760)
         self.setMinimumSize(920, 600)
 
@@ -136,7 +145,8 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(315)
+        sidebar.setMinimumWidth(310)
+        sidebar.setMaximumWidth(350)
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -144,12 +154,26 @@ class MainWindow(QMainWindow):
         # Top Bar
         top_bar = QFrame()
         top_bar.setObjectName("HeaderBar")
-        top_bar.setFixedHeight(60)
+        top_bar.setMinimumHeight(58)
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(14, 0, 10, 0)
-        top_layout.setSpacing(6)
+        top_layout.setContentsMargins(10, 6, 8, 6)
+        top_layout.setSpacing(4)
 
-        brand = QLabel("🧅 TorOnion")
+        logo_path = get_logo_path()
+        if logo_path.exists():
+            brand_icon = QLabel()
+            brand_icon.setStyleSheet("background: transparent;")
+            brand_icon.setPixmap(
+                QPixmap(str(logo_path)).scaled(
+                    26,
+                    26,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            top_layout.addWidget(brand_icon)
+
+        brand = QLabel("TorOnion")
         brand.setStyleSheet("font-size: 16px; font-weight: 700; background: transparent;")
         top_layout.addWidget(brand, 1)
 
@@ -174,7 +198,7 @@ class MainWindow(QMainWindow):
         settings_btn.clicked.connect(self._open_appearance_dialog)
         top_layout.addWidget(settings_btn)
 
-        lock_btn = QPushButton("🔒")
+        lock_btn = QPushButton("Lock")
         lock_btn.setObjectName("IconBtn")
         lock_btn.setToolTip("Lock Vault & Wipe RAM Key (Ctrl+L)")
         lock_btn.clicked.connect(self._lock_vault)
@@ -228,10 +252,10 @@ class MainWindow(QMainWindow):
         # Chat Header
         self._chat_header = QFrame()
         self._chat_header.setObjectName("HeaderBar")
-        self._chat_header.setFixedHeight(60)
+        self._chat_header.setMinimumHeight(60)
         h_layout = QHBoxLayout(self._chat_header)
-        h_layout.setContentsMargins(16, 0, 16, 0)
-        h_layout.setSpacing(12)
+        h_layout.setContentsMargins(14, 8, 14, 8)
+        h_layout.setSpacing(10)
 
         self._sidebar_btn = QPushButton("☰")
         self._sidebar_btn.setObjectName("IconBtn")
@@ -276,9 +300,19 @@ class MainWindow(QMainWindow):
         e_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         e_layout.setSpacing(10)
 
-        e_icon = QLabel("🧅")
+        e_icon = QLabel()
         e_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        e_icon.setStyleSheet("font-size: 46px; background: transparent;")
+        e_icon.setStyleSheet("background: transparent;")
+        logo_path = get_logo_path()
+        if logo_path.exists():
+            e_icon.setPixmap(
+                QPixmap(str(logo_path)).scaled(
+                    96,
+                    96,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
         e_layout.addWidget(e_icon)
 
         e_title = QLabel("End-to-End Anonymous Tor v3 Messaging")
@@ -316,7 +350,7 @@ class MainWindow(QMainWindow):
         # Composer Bar
         self._composer_bar = QFrame()
         self._composer_bar.setObjectName("ComposerBar")
-        self._composer_bar.setFixedHeight(64)
+        self._composer_bar.setMinimumHeight(64)
         comp_layout = QHBoxLayout(self._composer_bar)
         comp_layout.setContentsMargins(14, 10, 14, 10)
         comp_layout.setSpacing(10)
@@ -326,8 +360,8 @@ class MainWindow(QMainWindow):
 
         self._send_btn = QPushButton("Send ➤")
         self._send_btn.setObjectName("PrimaryBtn")
-        self._send_btn.setFixedHeight(44)
-        self._send_btn.setFixedWidth(96)
+        self._send_btn.setMinimumHeight(44)
+        self._send_btn.setMinimumWidth(88)
         self._send_btn.clicked.connect(self._send_current_message)
         comp_layout.addWidget(self._send_btn)
 
@@ -437,7 +471,7 @@ class MainWindow(QMainWindow):
             self._load_chat(peer_id)
         else:
             preview = incoming.content[:60] + ("..." if len(incoming.content) > 60 else "")
-            self._incoming_banner.setText(f"📩 New Tor message received: \"{preview}\" — Click to open")
+            self._incoming_banner.setText(f"● New Tor message received: \"{preview}\" — Click to open")
             self._incoming_banner.setVisible(True)
 
     def _on_message_updated(self, msg: Message) -> None:
@@ -467,7 +501,7 @@ class MainWindow(QMainWindow):
                 continue
 
             item = QListWidgetItem(self._contact_list)
-            row_widget = ContactRowWidget(contact)
+            row_widget = ContactRowWidget(contact, font_size=self._prefs.clamped_font_size())
             item.setSizeHint(row_widget.sizeHint())
             item.setData(Qt.ItemDataRole.UserRole, contact.onion_address)
             self._contact_list.addItem(item)
@@ -607,9 +641,13 @@ class MainWindow(QMainWindow):
         self._sidebar.setVisible(prefs.show_sidebar)
         self._tor_drawer.setVisible(prefs.show_tor_drawer)
         self._tor_drawer.apply_theme()
+        self._composer.update_height_for_font(prefs.clamped_font_size())
         self._msg_container.setStyleSheet(f"background-color: {COLORS['bg_deep']};")
+        self._peer_name_lbl.setStyleSheet(
+            f"font-size: {min(18, prefs.clamped_font_size() + 1)}px; font-weight: 700; background: transparent;"
+        )
         self._peer_onion_lbl.setStyleSheet(
-            f"font-family: monospace; font-size: {max(10, prefs.clamped_font_size() - 2)}px; "
+            f"font-family: monospace; font-size: {max(10, min(14, prefs.clamped_font_size() - 2))}px; "
             f"color: {COLORS['text_secondary']}; background: transparent;"
         )
 

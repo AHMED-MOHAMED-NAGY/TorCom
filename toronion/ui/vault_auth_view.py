@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from toronion.config import get_logo_path
 from toronion.data.vault import VaultAuthResult, VaultRepository, is_sqlcipher_available
 from toronion.ui.theme import COLORS
 
@@ -40,12 +42,27 @@ class VaultAuthView(QWidget):
 
         card = QFrame()
         card.setObjectName("AuthCard")
-        card.setFixedWidth(440)
+        card.setMinimumWidth(440)
+        card.setMaximumWidth(520)
         layout = QVBoxLayout(card)
         layout.setContentsMargins(32, 32, 32, 32)
         layout.setSpacing(14)
 
-        badge = QLabel("🧅  TORONION DESKTOP")
+        logo_path = get_logo_path()
+        if logo_path.exists():
+            logo_lbl = QLabel()
+            logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            logo_lbl.setStyleSheet("background: transparent;")
+            pix = QPixmap(str(logo_path)).scaled(
+                76,
+                76,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            logo_lbl.setPixmap(pix)
+            layout.addWidget(logo_lbl)
+
+        badge = QLabel("TORONION DESKTOP")
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setStyleSheet(
             f"color: {COLORS['onion_purple']}; font-size: 12px; font-weight: 700; "
@@ -80,7 +97,7 @@ class VaultAuthView(QWidget):
         pw_row.addWidget(self._pw_input)
 
         self._toggle_pw_btn = QPushButton("Show")
-        self._toggle_pw_btn.setFixedWidth(64)
+        self._toggle_pw_btn.setMinimumWidth(68)
         self._toggle_pw_btn.clicked.connect(self._toggle_password_visibility)
         pw_row.addWidget(self._toggle_pw_btn)
         layout.addLayout(pw_row)

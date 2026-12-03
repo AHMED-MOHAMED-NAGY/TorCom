@@ -47,6 +47,10 @@ class TestUIPreferencesAndThemes(unittest.TestCase):
         prefs = UIPreferences(font_size=4)
         self.assertEqual(prefs.clamped_font_size(), MIN_FONT_SIZE)
 
+    def test_tor_drawer_hidden_by_default(self) -> None:
+        prefs = UIPreferences()
+        self.assertFalse(prefs.show_tor_drawer)
+
 
 if __name__ == "__main__":
     unittest.main()

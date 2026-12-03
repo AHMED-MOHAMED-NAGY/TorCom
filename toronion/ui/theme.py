@@ -168,13 +168,15 @@ def build_stylesheet(prefs: UIPreferences | None = None) -> str:
     COLORS.update(p)
 
     font_px = prefs.clamped_font_size() if prefs else 13
+    # Keep toolbar/button chrome readable without overflowing fixed-width panels at 18–20px
+    chrome_px = max(11, min(15, font_px))
 
     return f"""
 QWidget {{
     background-color: {p["bg_deep"]};
     color: {p["text_primary"]};
     font-family: "Inter", "Ubuntu", "Segoe UI", "Noto Sans", sans-serif;
-    font-size: {font_px}px;
+    font-size: {chrome_px}px;
 }}
 
 QMainWindow {{
@@ -212,6 +214,7 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox {{
     border: 1px solid {p["border_subtle"]};
     border-radius: 10px;
     padding: 7px 12px;
+    font-size: {font_px}px;
     selection-background-color: {p["accent"]};
 }}
 
@@ -224,7 +227,8 @@ QPushButton {{
     color: {p["text_primary"]};
     border: 1px solid {p["border_subtle"]};
     border-radius: 8px;
-    padding: 7px 14px;
+    padding: 6px 12px;
+    font-size: {chrome_px}px;
     font-weight: 500;
 }}
 
@@ -262,9 +266,9 @@ QPushButton#IconBtn {{
     background-color: transparent;
     border: none;
     border-radius: 8px;
-    padding: 6px 8px;
+    padding: 5px 7px;
     color: {p["text_secondary"]};
-    font-size: {font_px + 1}px;
+    font-size: {chrome_px}px;
 }}
 
 QPushButton#IconBtn:hover {{
