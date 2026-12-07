@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from toronion.config import UNKNOWN_PEER_ID, get_app_data_dir, get_logo_path
+from toronion.crypto.session_manager import E2EESessionManager
 from toronion.data.models import Contact, Message, MessageStatus
 from toronion.data.vault import VaultRepository
 from toronion.tor.manager import TorManager
@@ -36,6 +37,7 @@ from toronion.ui.chat_widgets import (
     ContactRowWidget,
     IdentityDialog,
     MessageBubbleWidget,
+    SafetyNumberDialog,
 )
 from toronion.ui.preferences import (
     DEFAULT_FONT_SIZE,
@@ -86,12 +88,15 @@ class MainWindow(QMainWindow):
         self._data_dir = get_app_data_dir()
         self._prefs = load_ui_preferences(self._data_dir)
         self._vault = VaultRepository(self._data_dir)
+        self._e2ee = E2EESessionManager(self._vault)
         self._bridge = AppBridge(self)
         self._shortcuts: list[QShortcut] = []
+        self._show_crypto_inspector = False
 
         self._tor = TorManager(
             data_dir=self._data_dir,
             vault_repo=self._vault,
+            e2ee_manager=self._e2ee,
             on_state_changed=lambda s: self._bridge.tor_state_changed.emit(s),
             on_onion_changed=lambda o: self._bridge.onion_address_changed.emit(o),
             on_ports_changed=lambda s, c, p: self._bridge.tor_ports_changed.emit(s, c, p),
@@ -101,6 +106,7 @@ class MainWindow(QMainWindow):
         self._worker = StoreAndForwardWorker(
             vault_repo=self._vault,
             tor_manager=self._tor,
+            e2ee_manager=self._e2ee,
             on_message_updated=lambda m: self._bridge.message_updated.emit(m),
             on_log=lambda line: self._bridge.tor_log_appended.emit(line),
         )
@@ -279,6 +285,19 @@ class MainWindow(QMainWindow):
         peer_col.addWidget(self._peer_onion_lbl)
         h_layout.addLayout(peer_col, 1)
 
+        self._safety_btn = QPushButton("Safety #")
+        self._safety_btn.setToolTip("View Noise_XX Safety Number, Double Ratchet Counters & Rename Contact")
+        self._safety_btn.setVisible(False)
+        self._safety_btn.clicked.connect(self._open_safety_dialog)
+        h_layout.addWidget(self._safety_btn)
+
+        self._inspector_btn = QPushButton("DR")
+        self._inspector_btn.setCheckable(True)
+        self._inspector_btn.setToolTip("Toggle Crypto Inspector (show DR #N and ciphertext preview in bubbles)")
+        self._inspector_btn.setVisible(False)
+        self._inspector_btn.toggled.connect(self._toggle_crypto_inspector)
+        h_layout.addWidget(self._inspector_btn)
+
         self._copy_peer_btn = QPushButton("Copy .onion")
         self._copy_peer_btn.setVisible(False)
         self._copy_peer_btn.clicked.connect(self._copy_active_peer)
@@ -452,26 +471,28 @@ class MainWindow(QMainWindow):
         if not self._vault.is_unlocked:
             return
 
-        # Route incoming message: if it's our own Self-Ping, attach to our own onion chat if active
         peer_id = incoming.peer_hint
         own_onion = self._tor.onion_address
         if own_onion and incoming.content.startswith("SELF-PING") and self._active_peer == own_onion:
             peer_id = own_onion
 
-        self._vault.insert_message(
-            peer_onion_address=peer_id,
-            content=incoming.content,
-            is_outgoing=False,
-            status=MessageStatus.RECEIVED,
-            timestamp=incoming.received_at,
-        )
+        # Month 3 TOV1|MSG frames are already persisted inside TorP2PTransport before ACK
+        if not incoming.already_persisted:
+            self._vault.insert_message(
+                peer_onion_address=peer_id,
+                content=incoming.content,
+                is_outgoing=False,
+                status=MessageStatus.RECEIVED,
+                timestamp=incoming.received_at,
+            )
         self._refresh_contacts()
 
         if self._active_peer == peer_id:
             self._load_chat(peer_id)
         else:
+            self._last_incoming_peer = peer_id
             preview = incoming.content[:60] + ("..." if len(incoming.content) > 60 else "")
-            self._incoming_banner.setText(f"● New Tor message received: \"{preview}\" — Click to open")
+            self._incoming_banner.setText(f"● New E2EE message from {peer_id[:12]}: \"{preview}\" — Click to open")
             self._incoming_banner.setVisible(True)
 
     def _on_message_updated(self, msg: Message) -> None:
@@ -517,7 +538,8 @@ class MainWindow(QMainWindow):
 
     def _open_unknown_peer_chat(self) -> None:
         self._incoming_banner.setVisible(False)
-        self._open_chat(UNKNOWN_PEER_ID)
+        target = getattr(self, "_last_incoming_peer", UNKNOWN_PEER_ID)
+        self._open_chat(target)
 
     def _open_chat(self, peer_onion: str) -> None:
         self._active_peer = peer_onion
@@ -533,17 +555,23 @@ class MainWindow(QMainWindow):
         self._peer_avatar.set_identity(alias, peer_onion, size=38)
         self._peer_name_lbl.setText(alias)
         if peer_onion == UNKNOWN_PEER_ID:
-            self._peer_onion_lbl.setText("Unattributed incoming Month 2 Tor v3 messages (Port 80)")
+            self._peer_onion_lbl.setText("Unattributed incoming legacy Tor v3 messages (Port 80)")
             self._copy_peer_btn.setVisible(False)
+            self._safety_btn.setVisible(False)
+            self._inspector_btn.setVisible(False)
             self._composer_bar.setEnabled(False)
             self._composer.setPlaceholderText(
                 "Add the sender's .onion address via '+ New' to reply..."
             )
         else:
-            self._peer_onion_lbl.setText(peer_onion)
+            has_e2ee = self._e2ee.has_session(peer_onion)
+            prefix = "Encrypted (Noise_XX + Double Ratchet) • " if has_e2ee else "Tor v3 P2P • "
+            self._peer_onion_lbl.setText(f"{prefix}{peer_onion}")
             self._copy_peer_btn.setVisible(True)
+            self._safety_btn.setVisible(True)
+            self._inspector_btn.setVisible(True)
             self._composer_bar.setEnabled(True)
-            self._composer.setPlaceholderText("Write an anonymous Tor v3 message... (Enter to send)")
+            self._composer.setPlaceholderText("Write an E2EE Tor v3 message... (Enter to send)")
 
         self._chat_stack.setCurrentIndex(1)
         self._load_chat(peer_onion)
@@ -559,6 +587,7 @@ class MainWindow(QMainWindow):
                 msg,
                 font_size=self._prefs.clamped_font_size(),
                 compact=self._prefs.compact_bubbles,
+                show_crypto_inspector=self._show_crypto_inspector,
             )
             bubble.retry_requested.connect(self._worker.retry_message_now)
             self._msg_layout.addWidget(bubble)
@@ -609,6 +638,38 @@ class MainWindow(QMainWindow):
     def _open_identity_dialog(self) -> None:
         dlg = IdentityDialog(self._tor.onion_address, parent=self)
         dlg.exec()
+
+    def _open_safety_dialog(self) -> None:
+        if not self._active_peer or self._active_peer == UNKNOWN_PEER_ID:
+            return
+        alias = self._peer_name_lbl.text()
+        info = self._e2ee.get_session_info(self._active_peer)
+        dlg = SafetyNumberDialog(
+            peer_onion=self._active_peer,
+            current_alias=alias,
+            session_info=info,
+            on_rename=self._rename_contact,
+            on_reset_session=self._reset_peer_session,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _rename_contact(self, peer_onion: str, new_alias: str) -> None:
+        self._vault.rename_contact(peer_onion, new_alias)
+        self._refresh_contacts()
+        if self._active_peer == peer_onion:
+            self._open_chat(peer_onion)
+
+    def _reset_peer_session(self, peer_onion: str) -> None:
+        self._e2ee.delete_session(peer_onion)
+        self._refresh_contacts()
+        if self._active_peer == peer_onion:
+            self._open_chat(peer_onion)
+
+    def _toggle_crypto_inspector(self, checked: bool) -> None:
+        self._show_crypto_inspector = checked
+        if self._active_peer:
+            self._load_chat(self._active_peer)
 
     def _copy_active_peer(self) -> None:
         if self._active_peer and self._active_peer != UNKNOWN_PEER_ID:

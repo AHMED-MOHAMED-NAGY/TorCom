@@ -61,3 +61,4 @@ class IncomingP2PMessage:
     content: str
     received_at: int = field(default_factory=lambda: int(time.time() * 1000))
     peer_hint: str = UNKNOWN_PEER_ID
+    already_persisted: bool = False

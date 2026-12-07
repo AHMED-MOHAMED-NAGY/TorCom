@@ -48,6 +48,7 @@ class TorControlClient:
         self._lock = threading.Lock()
         self._event_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._last_newnym_monotonic: float = 0.0
 
     def connect_and_authenticate(self, control_port: int, cookie_file: Path) -> None:
         if not cookie_file.exists() or cookie_file.stat().st_size == 0:
@@ -154,6 +155,24 @@ class TorControlClient:
             daemon=True,
         )
         self._event_thread.start()
+
+    def signal_newnym_if_allowed(self, min_interval_s: float = 15.0) -> bool:
+        """Send rate-limited `SIGNAL NEWNYM` to flush stale Tor v3 HS descriptors."""
+        import time as _time
+
+        now = _time.monotonic()
+        with self._lock:
+            if self._sock is None:
+                return False
+            if now - self._last_newnym_monotonic < min_interval_s:
+                return False
+            try:
+                self._sock.sendall(b"SIGNAL NEWNYM\r\n")
+                self._last_newnym_monotonic = now
+                self._on_log("Sent SIGNAL NEWNYM to refresh Tor v3 descriptor cache.")
+                return True
+            except OSError:
+                return False
 
     def shutdown(self) -> None:
         self._stop_event.set()

@@ -1,13 +1,10 @@
-"""SQLCipher AES-256 Encrypted Vault Repository (onion_vault.db).
+"""SQLCipher AES-256 Encrypted Vault Repository (onion_vault.db) — Month 2 + Month 3.
 
-Matches the Android Room + SQLCipher schema (`identities`, `contacts`, `messages`)
-with additional Store-and-Forward queue columns (`retry_count`, `next_retry_at`).
-
-Security guarantees:
-- Database encrypted at rest using SQLCipher AES-256 with raw 256-bit Argon2id key.
-- Immediate decryption verification via `SELECT count(*) FROM sqlite_master;`.
-- Wrong passphrase raises/returns InvalidPassphrase without crashing.
-- Passphrase and derived key buffers are zeroed in RAM on lock/failure.
+Supports non-destructive upgrades of existing Ubuntu `onion_vault.db` files, adding:
+- `crypto_identity` (static X25519 Noise_XX keypair)
+- `ratchet_sessions` & `skipped_keys` (Signal Double Ratchet state)
+- `pending_queue` (Store-and-Forward queue with cached `encrypted_envelope_b64`)
+- `messages` crypto metadata columns (`message_uuid`, `ciphertext_preview`, `ratchet_number`)
 """
 
 from __future__ import annotations
@@ -15,17 +12,26 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from toronion.config import DATABASE_FILENAME, UNKNOWN_PEER_ID, restrict_path_permissions
 from toronion.data.kdf import KeyDerivationManager, wipe_bytearray
-from toronion.data.models import Contact, Identity, Message, MessageStatus
+from toronion.data.models import (
+    Contact,
+    CryptoIdentity,
+    Identity,
+    Message,
+    MessageStatus,
+    PendingQueueItem,
+    RatchetSessionRecord,
+    SkippedKeyRecord,
+)
 
 logger = logging.getLogger(__name__)
 
-# Try importing SQLCipher bindings (Ubuntu: `pip install sqlcipher3` or `sqlcipher3-binary`).
 _SQLCIPHER_MODULE: Any = None
 _SQLCIPHER_BACKEND = "none"
 
@@ -43,13 +49,11 @@ class VaultError(Exception):
 
 
 class InvalidPassphraseError(VaultError):
-    """Raised when SQLCipher rejects the derived key (file is not a database / HMAC mismatch)."""
+    """Raised when SQLCipher rejects the derived key."""
 
 
 @dataclass(slots=True)
 class VaultAuthResult:
-    """Outcome of creating or unlocking the encrypted vault."""
-
     ok: bool
     invalid_passphrase: bool = False
     derivation_time_ms: int = 0
@@ -61,7 +65,8 @@ CREATE TABLE IF NOT EXISTS identities (
     id INTEGER PRIMARY KEY NOT NULL,
     onion_address TEXT NOT NULL,
     onion_private_key TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    display_name TEXT NOT NULL DEFAULT 'Anonymous'
 );
 
 CREATE TABLE IF NOT EXISTS contacts (
@@ -78,7 +83,10 @@ CREATE TABLE IF NOT EXISTS messages (
     is_outgoing INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'SENT',
     retry_count INTEGER NOT NULL DEFAULT 0,
-    next_retry_at INTEGER NOT NULL DEFAULT 0
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    message_uuid TEXT,
+    ciphertext_preview TEXT,
+    ratchet_number INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_peer_time
@@ -86,6 +94,53 @@ CREATE INDEX IF NOT EXISTS idx_messages_peer_time
 
 CREATE INDEX IF NOT EXISTS idx_messages_status_retry
     ON messages (status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS crypto_identity (
+    id INTEGER PRIMARY KEY NOT NULL,
+    static_private_key_b64 TEXT NOT NULL,
+    static_public_key_b64 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ratchet_sessions (
+    peer_onion_address TEXT PRIMARY KEY NOT NULL,
+    peer_static_public_key_b64 TEXT NOT NULL,
+    safety_number TEXT NOT NULL,
+    dh_self_private_b64 TEXT NOT NULL,
+    dh_self_public_b64 TEXT NOT NULL,
+    dh_remote_public_b64 TEXT,
+    root_key_b64 TEXT NOT NULL,
+    send_chain_key_b64 TEXT,
+    recv_chain_key_b64 TEXT,
+    send_count INTEGER NOT NULL,
+    recv_count INTEGER NOT NULL,
+    previous_send_count INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skipped_keys (
+    peer_onion_address TEXT NOT NULL,
+    dh_public_key_b64 TEXT NOT NULL,
+    message_number INTEGER NOT NULL,
+    message_key_b64 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (peer_onion_address, dh_public_key_b64, message_number)
+);
+
+CREATE TABLE IF NOT EXISTS pending_queue (
+    message_uuid TEXT PRIMARY KEY NOT NULL,
+    message_local_id INTEGER NOT NULL,
+    peer_onion_address TEXT NOT NULL,
+    plaintext_content TEXT NOT NULL,
+    encrypted_envelope_b64 TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_next_retry
+    ON pending_queue (next_retry_at, created_at, message_local_id);
 """
 
 
@@ -108,6 +163,11 @@ class VaultRepository:
         self._conn: Any = None
         self._active_key: bytearray | None = None
         self._last_derivation_ms: int | None = None
+        self._on_lock_listeners: list[Callable[[], None]] = []
+
+    def add_on_lock_listener(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            self._on_lock_listeners.append(cb)
 
     @property
     def db_path(self) -> Path:
@@ -127,7 +187,7 @@ class VaultRepository:
         return self._db_path.exists() and self._kdf.has_salt()
 
     # -------------------------------------------------------------------------
-    # Vault Lifecycle: Create / Unlock / Lock
+    # Vault Lifecycle
     # -------------------------------------------------------------------------
 
     def create_vault(self, passphrase: str | bytearray) -> VaultAuthResult:
@@ -157,8 +217,7 @@ class VaultRepository:
                 self._last_derivation_ms = kdf_result.duration_ms
                 try:
                     conn = self._open_sqlcipher_connection(kdf_result.derived_key)
-                    conn.executescript(SCHEMA_SQL)
-                    conn.commit()
+                    self._init_and_migrate_schema(conn)
                     restrict_path_permissions(self._db_path, is_dir=False)
                     self._conn = conn
                     self._active_key = kdf_result.derived_key
@@ -208,9 +267,7 @@ class VaultRepository:
                 self._last_derivation_ms = kdf_result.duration_ms
                 try:
                     conn = self._open_sqlcipher_connection(kdf_result.derived_key)
-                    # Ensure schema exists / forward-compatible migration
-                    conn.executescript(SCHEMA_SQL)
-                    conn.commit()
+                    self._init_and_migrate_schema(conn)
                     self._conn = conn
                     self._active_key = kdf_result.derived_key
                     return VaultAuthResult(
@@ -237,12 +294,17 @@ class VaultRepository:
             wipe_bytearray(pw_buf)
 
     def lock_vault(self) -> None:
-        """Close the SQLCipher database and zero the 256-bit key in RAM."""
         with self._lock:
+            listeners = list(self._on_lock_listeners)
             self._close_and_wipe_locked()
+        for cb in listeners:
+            try:
+                cb()
+            except Exception:
+                pass
 
     # -------------------------------------------------------------------------
-    # Identity Operations (Tor v3 Ed25519 Onion Service)
+    # Tor Onion Identity
     # -------------------------------------------------------------------------
 
     def save_onion_identity(
@@ -271,7 +333,7 @@ class VaultRepository:
         with self._lock:
             conn = self._require_conn()
             row = conn.execute(
-                "SELECT id, onion_address, onion_private_key, created_at FROM identities WHERE id = 1"
+                "SELECT id, onion_address, onion_private_key, created_at, display_name FROM identities WHERE id = 1"
             ).fetchone()
             if row is None:
                 return None
@@ -280,11 +342,183 @@ class VaultRepository:
                 onion_address=str(row[1]),
                 onion_private_key=str(row[2]),
                 created_at=int(row[3]),
+                display_name=str(row[4] or "Anonymous"),
             )
 
     # -------------------------------------------------------------------------
-    # Contact Operations
+    # Crypto Identity & Double Ratchet Sessions (Month 3)
     # -------------------------------------------------------------------------
+
+    def save_crypto_identity(self, identity: CryptoIdentity) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO crypto_identity (id, static_private_key_b64, static_public_key_b64, created_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    static_private_key_b64 = excluded.static_private_key_b64,
+                    static_public_key_b64 = excluded.static_public_key_b64,
+                    created_at = excluded.created_at
+                """,
+                (identity.static_private_key_b64, identity.static_public_key_b64, identity.created_at),
+            )
+            conn.commit()
+
+    def get_crypto_identity(self) -> CryptoIdentity | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT id, static_private_key_b64, static_public_key_b64, created_at FROM crypto_identity WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                return None
+            return CryptoIdentity(
+                id=int(row[0]),
+                static_private_key_b64=str(row[1]),
+                static_public_key_b64=str(row[2]),
+                created_at=int(row[3]),
+            )
+
+    def save_ratchet_session_with_skipped_keys(
+        self,
+        session: RatchetSessionRecord,
+        skipped_keys: list[SkippedKeyRecord],
+    ) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO ratchet_sessions (
+                    peer_onion_address, peer_static_public_key_b64, safety_number,
+                    dh_self_private_b64, dh_self_public_b64, dh_remote_public_b64,
+                    root_key_b64, send_chain_key_b64, recv_chain_key_b64,
+                    send_count, recv_count, previous_send_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(peer_onion_address) DO UPDATE SET
+                    peer_static_public_key_b64 = excluded.peer_static_public_key_b64,
+                    safety_number = excluded.safety_number,
+                    dh_self_private_b64 = excluded.dh_self_private_b64,
+                    dh_self_public_b64 = excluded.dh_self_public_b64,
+                    dh_remote_public_b64 = excluded.dh_remote_public_b64,
+                    root_key_b64 = excluded.root_key_b64,
+                    send_chain_key_b64 = excluded.send_chain_key_b64,
+                    recv_chain_key_b64 = excluded.recv_chain_key_b64,
+                    send_count = excluded.send_count,
+                    recv_count = excluded.recv_count,
+                    previous_send_count = excluded.previous_send_count,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    session.peer_onion_address,
+                    session.peer_static_public_key_b64,
+                    session.safety_number,
+                    session.dh_self_private_b64,
+                    session.dh_self_public_b64,
+                    session.dh_remote_public_b64,
+                    session.root_key_b64,
+                    session.send_chain_key_b64,
+                    session.recv_chain_key_b64,
+                    session.send_count,
+                    session.recv_count,
+                    session.previous_send_count,
+                    session.updated_at,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM skipped_keys WHERE peer_onion_address = ?",
+                (session.peer_onion_address,),
+            )
+            for sk in skipped_keys:
+                conn.execute(
+                    """
+                    INSERT INTO skipped_keys (
+                        peer_onion_address, dh_public_key_b64, message_number, message_key_b64, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sk.peer_onion_address,
+                        sk.dh_public_key_b64,
+                        sk.message_number,
+                        sk.message_key_b64,
+                        sk.created_at,
+                    ),
+                )
+            conn.commit()
+
+    def get_ratchet_session(self, peer_onion_address: str) -> RatchetSessionRecord | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                """
+                SELECT peer_onion_address, peer_static_public_key_b64, safety_number,
+                       dh_self_private_b64, dh_self_public_b64, dh_remote_public_b64,
+                       root_key_b64, send_chain_key_b64, recv_chain_key_b64,
+                       send_count, recv_count, previous_send_count, updated_at
+                FROM ratchet_sessions WHERE peer_onion_address = ?
+                """,
+                (peer_onion_address,),
+            ).fetchone()
+            if row is None:
+                return None
+            return RatchetSessionRecord(
+                peer_onion_address=str(row[0]),
+                peer_static_public_key_b64=str(row[1]),
+                safety_number=str(row[2]),
+                dh_self_private_b64=str(row[3]),
+                dh_self_public_b64=str(row[4]),
+                dh_remote_public_b64=str(row[5]) if row[5] is not None else None,
+                root_key_b64=str(row[6]),
+                send_chain_key_b64=str(row[7]) if row[7] is not None else None,
+                recv_chain_key_b64=str(row[8]) if row[8] is not None else None,
+                send_count=int(row[9]),
+                recv_count=int(row[10]),
+                previous_send_count=int(row[11]),
+                updated_at=int(row[12]),
+            )
+
+    def get_skipped_keys(self, peer_onion_address: str) -> list[SkippedKeyRecord]:
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT peer_onion_address, dh_public_key_b64, message_number, message_key_b64, created_at
+                FROM skipped_keys WHERE peer_onion_address = ?
+                """,
+                (peer_onion_address,),
+            ).fetchall()
+            return [
+                SkippedKeyRecord(
+                    peer_onion_address=str(r[0]),
+                    dh_public_key_b64=str(r[1]),
+                    message_number=int(r[2]),
+                    message_key_b64=str(r[3]),
+                    created_at=int(r[4]),
+                )
+                for r in rows
+            ]
+
+    def delete_ratchet_session(self, peer_onion_address: str) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute("DELETE FROM skipped_keys WHERE peer_onion_address = ?", (peer_onion_address,))
+            conn.execute("DELETE FROM ratchet_sessions WHERE peer_onion_address = ?", (peer_onion_address,))
+            conn.commit()
+
+    # -------------------------------------------------------------------------
+    # Contacts
+    # -------------------------------------------------------------------------
+
+    def get_contact(self, onion_address: str) -> Contact | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT onion_address, alias, added_at FROM contacts WHERE onion_address = ?",
+                (onion_address,),
+            ).fetchone()
+            if row is None:
+                return None
+            return Contact(onion_address=str(row[0]), alias=str(row[1]), added_at=int(row[2]))
 
     def save_contact(self, onion_address: str, alias: str, added_at: int | None = None) -> None:
         ts = added_at if added_at is not None else int(time.time() * 1000)
@@ -301,6 +535,18 @@ class VaultRepository:
             )
             conn.commit()
 
+    def rename_contact(self, onion_address: str, new_alias: str) -> None:
+        clean = new_alias.strip()
+        if not clean:
+            return
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                "UPDATE contacts SET alias = ? WHERE onion_address = ?",
+                (clean, onion_address),
+            )
+            conn.commit()
+
     def delete_contact(self, onion_address: str, delete_messages: bool = False) -> None:
         with self._lock:
             conn = self._require_conn()
@@ -310,7 +556,6 @@ class VaultRepository:
             conn.commit()
 
     def get_all_contacts(self) -> list[Contact]:
-        """Return contacts enriched with latest message preview, timestamp, and pending count."""
         with self._lock:
             conn = self._require_conn()
             rows = conn.execute(
@@ -330,10 +575,13 @@ class VaultRepository:
                         ORDER BY m.timestamp DESC, m.id DESC LIMIT 1
                     ), c.added_at) AS last_ts,
                     COALESCE((
-                        SELECT COUNT(*) FROM messages m
-                        WHERE m.peer_onion_address = c.onion_address
-                          AND m.status = 'PENDING'
-                    ), 0) AS pending_cnt
+                        SELECT COUNT(*) FROM pending_queue p
+                        WHERE p.peer_onion_address = c.onion_address
+                    ), 0) AS pending_cnt,
+                    EXISTS(
+                        SELECT 1 FROM ratchet_sessions r
+                        WHERE r.peer_onion_address = c.onion_address
+                    ) AS has_e2ee
                 FROM contacts c
                 ORDER BY last_ts DESC
                 """
@@ -347,11 +595,11 @@ class VaultRepository:
                     last_message_preview=str(r[3]),
                     last_message_at=int(r[4]),
                     pending_count=int(r[5]),
+                    has_e2ee_session=bool(r[6]),
                 )
                 for r in rows
             ]
 
-            # Include synthetic "Incoming (Tor Peer)" thread if unattributed Month 2 messages exist
             known = {c.onion_address for c in contacts}
             if UNKNOWN_PEER_ID not in known:
                 row = conn.execute(
@@ -367,7 +615,7 @@ class VaultRepository:
                         0,
                         Contact(
                             onion_address=UNKNOWN_PEER_ID,
-                            alias="Incoming (Tor Peer)",
+                            alias="Incoming (Legacy)",
                             added_at=int(row[1]),
                             last_message_preview=str(row[0]),
                             last_message_at=int(row[1]),
@@ -376,7 +624,7 @@ class VaultRepository:
             return contacts
 
     # -------------------------------------------------------------------------
-    # Message & Store-and-Forward Queue Operations
+    # Messages
     # -------------------------------------------------------------------------
 
     def insert_message(
@@ -388,6 +636,9 @@ class VaultRepository:
         timestamp: int | None = None,
         retry_count: int = 0,
         next_retry_at: int = 0,
+        message_uuid: str | None = None,
+        ciphertext_preview: str | None = None,
+        ratchet_number: int | None = None,
     ) -> Message:
         ts = timestamp if timestamp is not None else int(time.time() * 1000)
         resolved_status = status or (MessageStatus.SENT if is_outgoing else MessageStatus.RECEIVED)
@@ -396,8 +647,9 @@ class VaultRepository:
             cur = conn.execute(
                 """
                 INSERT INTO messages (
-                    peer_onion_address, content, timestamp, is_outgoing, status, retry_count, next_retry_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    peer_onion_address, content, timestamp, is_outgoing, status,
+                    retry_count, next_retry_at, message_uuid, ciphertext_preview, ratchet_number
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     peer_onion_address,
@@ -407,12 +659,14 @@ class VaultRepository:
                     resolved_status,
                     retry_count,
                     next_retry_at,
+                    message_uuid,
+                    ciphertext_preview,
+                    ratchet_number,
                 ),
             )
             conn.commit()
-            msg_id = int(cur.lastrowid)
             return Message(
-                id=msg_id,
+                id=int(cur.lastrowid),
                 peer_onion_address=peer_onion_address,
                 content=content,
                 timestamp=ts,
@@ -420,11 +674,27 @@ class VaultRepository:
                 status=resolved_status,
                 retry_count=retry_count,
                 next_retry_at=next_retry_at,
+                message_uuid=message_uuid,
+                ciphertext_preview=ciphertext_preview,
+                ratchet_number=ratchet_number,
             )
 
-    def update_message_status(
+    def find_message_by_uuid(self, message_uuid: str) -> Message | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                """
+                SELECT id, peer_onion_address, content, timestamp, is_outgoing, status,
+                       retry_count, next_retry_at, message_uuid, ciphertext_preview, ratchet_number
+                FROM messages WHERE message_uuid = ? LIMIT 1
+                """,
+                (message_uuid,),
+            ).fetchone()
+            return self._row_to_message(row) if row is not None else None
+
+    def mark_message_status_by_uuid(
         self,
-        message_id: int,
+        message_uuid: str,
         status: str,
         retry_count: int | None = None,
         next_retry_at: int | None = None,
@@ -433,15 +703,25 @@ class VaultRepository:
             conn = self._require_conn()
             if retry_count is not None and next_retry_at is not None:
                 conn.execute(
-                    """
-                    UPDATE messages
-                    SET status = ?, retry_count = ?, next_retry_at = ?
-                    WHERE id = ?
-                    """,
-                    (status, retry_count, next_retry_at, message_id),
+                    "UPDATE messages SET status = ?, retry_count = ?, next_retry_at = ? WHERE message_uuid = ?",
+                    (status, retry_count, next_retry_at, message_uuid),
                 )
             else:
-                conn.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))
+                conn.execute("UPDATE messages SET status = ? WHERE message_uuid = ?", (status, message_uuid))
+            conn.commit()
+
+    def update_message_crypto_metadata(
+        self,
+        message_uuid: str,
+        ciphertext_preview: str,
+        ratchet_number: int,
+    ) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                "UPDATE messages SET ciphertext_preview = ?, ratchet_number = ? WHERE message_uuid = ?",
+                (ciphertext_preview, ratchet_number, message_uuid),
+            )
             conn.commit()
 
     def get_messages_for_peer(self, peer_onion_address: str) -> list[Message]:
@@ -449,7 +729,8 @@ class VaultRepository:
             conn = self._require_conn()
             rows = conn.execute(
                 """
-                SELECT id, peer_onion_address, content, timestamp, is_outgoing, status, retry_count, next_retry_at
+                SELECT id, peer_onion_address, content, timestamp, is_outgoing, status,
+                       retry_count, next_retry_at, message_uuid, ciphertext_preview, ratchet_number
                 FROM messages
                 WHERE peer_onion_address = ?
                 ORDER BY timestamp ASC, id ASC
@@ -458,44 +739,105 @@ class VaultRepository:
             ).fetchall()
             return [self._row_to_message(r) for r in rows]
 
-    def get_due_pending_messages(self, now_ms: int | None = None) -> list[Message]:
+    # -------------------------------------------------------------------------
+    # Store-and-Forward Pending Queue (Month 3 — Cached Envelope + FIFO)
+    # -------------------------------------------------------------------------
+
+    def insert_pending_item(self, item: PendingQueueItem) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO pending_queue (
+                    message_uuid, message_local_id, peer_onion_address, plaintext_content,
+                    encrypted_envelope_b64, retry_count, next_retry_at, last_error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_uuid) DO UPDATE SET
+                    retry_count = excluded.retry_count,
+                    next_retry_at = excluded.next_retry_at,
+                    last_error = excluded.last_error
+                """,
+                (
+                    item.message_uuid,
+                    item.message_local_id,
+                    item.peer_onion_address,
+                    item.plaintext_content,
+                    item.encrypted_envelope_b64,
+                    item.retry_count,
+                    item.next_retry_at,
+                    item.last_error,
+                    item.created_at,
+                ),
+            )
+            conn.commit()
+
+    def update_pending_encrypted_envelope(self, message_uuid: str, envelope_b64: str) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                "UPDATE pending_queue SET encrypted_envelope_b64 = ? WHERE message_uuid = ?",
+                (envelope_b64, message_uuid),
+            )
+            conn.commit()
+
+    def update_pending_retry(
+        self,
+        message_uuid: str,
+        retry_count: int,
+        next_retry_at: int,
+        last_error: str | None,
+    ) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                UPDATE pending_queue
+                SET retry_count = ?, next_retry_at = ?, last_error = ?
+                WHERE message_uuid = ?
+                """,
+                (retry_count, next_retry_at, last_error, message_uuid),
+            )
+            conn.commit()
+
+    def delete_pending_item(self, message_uuid: str) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute("DELETE FROM pending_queue WHERE message_uuid = ?", (message_uuid,))
+            conn.commit()
+
+    def get_due_pending_items(self, now_ms: int | None = None) -> list[PendingQueueItem]:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         with self._lock:
             conn = self._require_conn()
             rows = conn.execute(
                 """
-                SELECT id, peer_onion_address, content, timestamp, is_outgoing, status, retry_count, next_retry_at
-                FROM messages
-                WHERE is_outgoing = 1
-                  AND status = ?
-                  AND next_retry_at <= ?
-                ORDER BY timestamp ASC, id ASC
+                SELECT message_uuid, message_local_id, peer_onion_address, plaintext_content,
+                       encrypted_envelope_b64, retry_count, next_retry_at, last_error, created_at
+                FROM pending_queue
+                WHERE next_retry_at <= ?
+                ORDER BY created_at ASC, message_local_id ASC
                 """,
-                (MessageStatus.PENDING, now),
+                (now,),
             ).fetchall()
-            return [self._row_to_message(r) for r in rows]
+            return [self._row_to_pending(r) for r in rows]
 
-    def get_all_pending_messages(self) -> list[Message]:
+    def get_all_pending_items(self) -> list[PendingQueueItem]:
         with self._lock:
             conn = self._require_conn()
             rows = conn.execute(
                 """
-                SELECT id, peer_onion_address, content, timestamp, is_outgoing, status, retry_count, next_retry_at
-                FROM messages
-                WHERE is_outgoing = 1 AND status = ?
-                ORDER BY timestamp ASC, id ASC
-                """,
-                (MessageStatus.PENDING,),
+                SELECT message_uuid, message_local_id, peer_onion_address, plaintext_content,
+                       encrypted_envelope_b64, retry_count, next_retry_at, last_error, created_at
+                FROM pending_queue
+                ORDER BY created_at ASC, message_local_id ASC
+                """
             ).fetchall()
-            return [self._row_to_message(r) for r in rows]
+            return [self._row_to_pending(r) for r in rows]
 
     def get_pending_count(self) -> int:
         with self._lock:
             conn = self._require_conn()
-            row = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE is_outgoing = 1 AND status = ?",
-                (MessageStatus.PENDING,),
-            ).fetchone()
+            row = conn.execute("SELECT COUNT(*) FROM pending_queue").fetchone()
             return int(row[0]) if row else 0
 
     def get_message_count(self) -> int:
@@ -504,25 +846,36 @@ class VaultRepository:
             row = conn.execute("SELECT COUNT(*) FROM messages").fetchone()
             return int(row[0]) if row else 0
 
-    def reassign_message_peer(self, message_id: int, new_peer_onion: str) -> None:
-        with self._lock:
-            conn = self._require_conn()
-            conn.execute(
-                "UPDATE messages SET peer_onion_address = ? WHERE id = ?",
-                (new_peer_onion, message_id),
-            )
-            conn.commit()
+    # -------------------------------------------------------------------------
+    # Internal Helpers & Non-Destructive Migrations
+    # -------------------------------------------------------------------------
 
-    # -------------------------------------------------------------------------
-    # Internal Helpers
-    # -------------------------------------------------------------------------
+    @staticmethod
+    def _init_and_migrate_schema(conn: Any) -> None:
+        conn.executescript(SCHEMA_SQL)
+
+        # Non-destructive column migrations for existing Month 2 Ubuntu vaults
+        id_cols = {r[1] for r in conn.execute("PRAGMA table_info(identities)").fetchall()}
+        if "display_name" not in id_cols:
+            conn.execute("ALTER TABLE identities ADD COLUMN display_name TEXT NOT NULL DEFAULT 'Anonymous'")
+
+        msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "message_uuid" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN message_uuid TEXT")
+        if "ciphertext_preview" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN ciphertext_preview TEXT")
+        if "ratchet_number" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN ratchet_number INTEGER")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_uuid ON messages (message_uuid)")
+        conn.commit()
 
     @staticmethod
     def _ensure_sqlcipher_installed() -> None:
         if _SQLCIPHER_MODULE is None:
             raise VaultError(
                 "SQLCipher Python binding is not installed. "
-                "Install it on Ubuntu via `pip install sqlcipher3-binary` (or `sudo apt install libsqlcipher-dev && pip install sqlcipher3`)."
+                "Install it on Ubuntu via `pip install sqlcipher3-binary`."
             )
 
     def _open_sqlcipher_connection(self, derived_key: bytearray) -> Any:
@@ -532,10 +885,8 @@ class VaultRepository:
         conn = _SQLCIPHER_MODULE.connect(str(self._db_path), check_same_thread=False)
         try:
             hex_key = derived_key.hex()
-            # Use SQLCipher raw 256-bit key syntax so SQLCipher does not run PBKDF2 on top of Argon2id
             conn.execute(f"PRAGMA key = \"x'{hex_key}'\";")
             conn.execute("PRAGMA cipher_compatibility = 4;")
-            # Immediate page-1 HMAC/decryption verification (matches Android AppDatabase.kt)
             cur = conn.execute("SELECT count(*) FROM sqlite_master;")
             cur.fetchone()
             return conn
@@ -555,14 +906,7 @@ class VaultRepository:
         msg = str(exc).lower()
         return any(
             token in msg
-            for token in (
-                "file is not a database",
-                "not a database",
-                "hmac",
-                "code 26",
-                "decrypt",
-                "cipher",
-            )
+            for token in ("file is not a database", "not a database", "hmac", "code 26", "decrypt", "cipher")
         )
 
     def _require_conn(self) -> Any:
@@ -600,4 +944,21 @@ class VaultRepository:
             status=str(row[5]),
             retry_count=int(row[6]),
             next_retry_at=int(row[7]),
+            message_uuid=str(row[8]) if row[8] is not None else None,
+            ciphertext_preview=str(row[9]) if row[9] is not None else None,
+            ratchet_number=int(row[10]) if row[10] is not None else None,
+        )
+
+    @staticmethod
+    def _row_to_pending(row: tuple[Any, ...]) -> PendingQueueItem:
+        return PendingQueueItem(
+            message_uuid=str(row[0]),
+            message_local_id=int(row[1]),
+            peer_onion_address=str(row[2]),
+            plaintext_content=str(row[3]),
+            encrypted_envelope_b64=str(row[4]) if row[4] is not None else None,
+            retry_count=int(row[5]),
+            next_retry_at=int(row[6]),
+            last_error=str(row[7]) if row[7] is not None else None,
+            created_at=int(row[8]),
         )

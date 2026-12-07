@@ -18,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from toronion.config import MAX_LOG_LINES, restrict_path_permissions
+from toronion.crypto.session_manager import E2EESessionManager
 from toronion.data.vault import VaultRepository
 from toronion.tor.control import TorControlClient
 from toronion.tor.models import IncomingP2PMessage, TorState, TorStatusKind
@@ -34,6 +35,7 @@ class TorManager:
         self,
         data_dir: Path,
         vault_repo: VaultRepository,
+        e2ee_manager: E2EESessionManager | None = None,
         on_state_changed: Callable[[TorState], None] | None = None,
         on_onion_changed: Callable[[str | None], None] | None = None,
         on_ports_changed: Callable[[int | None, int | None, int | None], None] | None = None,
@@ -42,6 +44,7 @@ class TorManager:
     ) -> None:
         self._data_dir = Path(data_dir)
         self._vault_repo = vault_repo
+        self._e2ee_manager = e2ee_manager
 
         self._on_state_changed = on_state_changed
         self._on_onion_changed = on_onion_changed
@@ -68,6 +71,8 @@ class TorManager:
         self._transport = TorP2PTransport(
             on_incoming=self._handle_incoming_message,
             on_log=self._append_log,
+            vault_repo=self._vault_repo,
+            e2ee_manager=self._e2ee_manager,
         )
 
     # -------------------------------------------------------------------------
@@ -157,6 +162,13 @@ class TorManager:
         self._notify_onion()
         self._notify_ports()
         self._append_log("Tor daemon stopped.")
+
+    def signal_newnym_if_allowed(self, min_interval_s: float = 15.0) -> bool:
+        with self._lock:
+            client = self._control_client
+        if client is None:
+            return False
+        return client.signal_newnym_if_allowed(min_interval_s)
 
     def send_p2p_message(self, target_onion: str, text: str) -> None:
         """Synchronously send a UTF-8 message to `<target_onion>:80` via Tor SOCKS5."""
@@ -425,7 +437,7 @@ class TorManager:
         """Generate the private torrc matching Android's TorManagerService.buildTorrc()."""
         lines = [
             f"DataDirectory {data_dir}",
-            "SocksPort auto",
+            "SocksPort auto ExtendedErrors",
             "ControlPort auto",
             f"ControlPortWriteToFile {control_port_file}",
             "CookieAuthentication 1",

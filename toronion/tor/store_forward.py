@@ -1,29 +1,42 @@
-"""Asynchronous Store-and-Forward (DTN) Queue & Exponential Backoff Worker.
+"""Month 3 E2EE Store-and-Forward Pending Queue & Exponential Backoff Engine.
 
-Implements TİD §5.5:
-- When a peer's Tor v3 Onion Service is offline or Tor is still bootstrapping,
-  outgoing messages stay encrypted in the local SQLCipher `messages` table with `PENDING` status.
-- A background worker periodically retries due messages using Exponential Backoff:
-  15s -> 30s -> 60s (1m) -> 180s (3m) -> 600s (10m) -> 1800s (30m).
-- 100% wire-compatible with Android's Month 2 TorP2PTransport (plain UTF-8 newline-delimited TCP).
+Matches Android `MessageQueueManager.kt` & `BackoffCalculator.kt`:
+- Enqueues outgoing messages in `messages` (`PENDING`) + `pending_queue` in SQLCipher.
+- Serializes delivery per peer (FIFO).
+- Automatically performs single-socket `Noise_XX` handshake if no Double Ratchet session exists.
+- Encrypts ONCE and caches `encrypted_envelope_b64` in SQLCipher before sending so retries
+  NEVER double-advance the Double Ratchet.
+- Sends `TOV1|MSG|<uuid>|<localOnion>|<ts>|<envB64>` and waits for `TOV1|ACK|<uuid>`.
+- Exponential backoff: 5s -> 10s -> 20s -> 40s -> 80s -> 120s (+ up to 1.5s jitter, max 20 retries).
+- Triggers rate-limited `SIGNAL NEWNYM` on stale Tor v3 descriptor errors (`0xF0`, `0xF2`, `0xF7`, timeout).
 """
 
 from __future__ import annotations
 
+import random
+import socket
 import threading
 import time
+import uuid
 from collections.abc import Callable
 
-from toronion.data.models import Message, MessageStatus
+from toronion.crypto.primitives import CryptoPrimitives
+from toronion.crypto.session_manager import E2EESessionManager
+from toronion.data.kdf import wipe_bytearray
+from toronion.data.models import Message, MessageStatus, PendingQueueItem
 from toronion.data.vault import VaultRepository
 from toronion.tor.manager import TorManager
+from toronion.tor.transport import TorSocks5Exception, build_ciphertext_preview
+from toronion.tor.wire_protocol import MsgFrame, normalize_onion_address
 
-# Exponential Backoff intervals in seconds (matching TİD §5.5)
-BACKOFF_SCHEDULE_SECONDS: tuple[int, ...] = (15, 30, 60, 180, 600, 1800)
+# Backoff schedule matching Android BackoffCalculator.kt (seconds)
+BACKOFF_SCHEDULE_SECONDS: tuple[int, ...] = (5, 10, 20, 40, 80, 120)
+MAX_RETRIES = 20
+MAX_JITTER_MS = 1500
 
 
 def compute_backoff_seconds(retry_count: int) -> int:
-    """Return the backoff delay in seconds for the given 0-based retry attempt."""
+    """Return base backoff delay in seconds for the given 0-based retry count."""
     if retry_count <= 0:
         return BACKOFF_SCHEDULE_SECONDS[0]
     idx = min(retry_count, len(BACKOFF_SCHEDULE_SECONDS) - 1)
@@ -31,27 +44,29 @@ def compute_backoff_seconds(retry_count: int) -> int:
 
 
 class StoreAndForwardWorker:
-    """Manages immediate P2P delivery with automatic Store-and-Forward fallback and retries."""
+    """Per-peer FIFO E2EE Store-and-Forward delivery engine."""
 
-    POLL_INTERVAL_S = 5.0
+    POLL_INTERVAL_S = 3.0
 
     def __init__(
         self,
         vault_repo: VaultRepository,
         tor_manager: TorManager,
+        e2ee_manager: E2EESessionManager,
         on_message_updated: Callable[[Message], None] | None = None,
         on_log: Callable[[str], None] | None = None,
     ) -> None:
         self._vault = vault_repo
         self._tor = tor_manager
+        self._e2ee = e2ee_manager
         self._on_message_updated = on_message_updated
         self._on_log = on_log
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._in_flight: set[int] = set()
         self._lock = threading.Lock()
+        self._peer_locks: dict[str, threading.Lock] = {}
 
     def start(self) -> None:
         with self._lock:
@@ -61,7 +76,7 @@ class StoreAndForwardWorker:
             self._wake_event.clear()
             self._thread = threading.Thread(
                 target=self._worker_loop,
-                name="store-and-forward-worker",
+                name="e2ee-store-and-forward",
                 daemon=True,
             )
             self._thread.start()
@@ -70,70 +85,96 @@ class StoreAndForwardWorker:
         self._stop_event.set()
         self._wake_event.set()
         with self._lock:
-            thread = self._thread
+            t = self._thread
             self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
 
     def flush_now(self) -> None:
-        """Immediately retry all PENDING messages regardless of their backoff timer."""
         if not self._vault.is_unlocked:
             return
-        now_ms = int(time.time() * 1000)
-        for msg in self._vault.get_all_pending_messages():
-            self._vault.update_message_status(
-                message_id=msg.id,
-                status=MessageStatus.PENDING,
-                retry_count=msg.retry_count,
-                next_retry_at=now_ms,
-            )
+        all_pending = self._vault.get_all_pending_items()
+        had_failure = any(it.retry_count > 0 or bool(it.last_error) for it in all_pending)
+        for it in all_pending:
+            self._vault.update_pending_retry(it.message_uuid, it.retry_count, 0, it.last_error)
+        if had_failure:
+            self._tor.signal_newnym_if_allowed(15.0)
         self._wake_event.set()
 
     def send_or_queue(self, peer_onion: str, content: str) -> Message:
-        """Persist an outgoing message and attempt immediate Tor P2P delivery (or queue if offline)."""
-        now_ms = int(time.time() * 1000)
-        initial_status = MessageStatus.SENDING if self._tor.state.is_ready else MessageStatus.PENDING
-        next_retry = now_ms if not self._tor.state.is_ready else now_ms + (BACKOFF_SCHEDULE_SECONDS[0] * 1000)
+        """Persist outgoing message in SQLCipher (`PENDING`) + `pending_queue` and wake worker."""
+        normalized_peer = normalize_onion_address(peer_onion)
+        if not normalized_peer:
+            raise ValueError("Invalid peer .onion address.")
+        trimmed = content.strip()
+        if not trimmed:
+            raise ValueError("Message cannot be empty.")
 
+        if self._vault.get_contact(normalized_peer) is None:
+            self._vault.save_contact(normalized_peer, normalized_peer[:12])
+
+        now_ms = int(time.time() * 1000)
+        msg_uuid = str(uuid.uuid4())
         msg = self._vault.insert_message(
-            peer_onion_address=peer_onion,
-            content=content,
+            peer_onion_address=normalized_peer,
+            content=trimmed,
             is_outgoing=True,
-            status=initial_status,
+            status=MessageStatus.PENDING,
             timestamp=now_ms,
-            retry_count=0,
-            next_retry_at=next_retry,
+            message_uuid=msg_uuid,
+        )
+        self._vault.insert_pending_item(
+            PendingQueueItem(
+                message_uuid=msg_uuid,
+                message_local_id=msg.id,
+                peer_onion_address=normalized_peer,
+                plaintext_content=trimmed,
+                encrypted_envelope_b64=None,
+                retry_count=0,
+                next_retry_at=now_ms,
+                last_error=None,
+                created_at=now_ms,
+            )
         )
         self._emit_update(msg)
-
-        if self._tor.state.is_ready:
-            threading.Thread(
-                target=self._attempt_delivery,
-                args=(msg,),
-                name=f"p2p-send-{msg.id}",
-                daemon=True,
-            ).start()
-        else:
-            self._log(f"Queued message #{msg.id} for {peer_onion[:16]}... (Tor not ready yet).")
-
+        self._wake_event.set()
         return msg
 
     def retry_message_now(self, msg: Message) -> None:
-        """Trigger an immediate delivery retry for a single PENDING/FAILED message."""
-        if not self._vault.is_unlocked:
+        if not self._vault.is_unlocked or not msg.message_uuid:
             return
-        now_ms = int(time.time() * 1000)
-        self._vault.update_message_status(
-            message_id=msg.id,
-            status=MessageStatus.PENDING,
-            retry_count=msg.retry_count,
-            next_retry_at=now_ms,
-        )
+        self._vault.mark_message_status_by_uuid(msg.message_uuid, MessageStatus.PENDING, 0, 0)
+        existing = [it for it in self._vault.get_all_pending_items() if it.message_uuid == msg.message_uuid]
+        if existing:
+            self._vault.update_pending_retry(msg.message_uuid, 0, 0, None)
+        else:
+            self._vault.insert_pending_item(
+                PendingQueueItem(
+                    message_uuid=msg.message_uuid,
+                    message_local_id=msg.id,
+                    peer_onion_address=msg.peer_onion_address,
+                    plaintext_content=msg.content,
+                    encrypted_envelope_b64=None,
+                    retry_count=0,
+                    next_retry_at=0,
+                    last_error=None,
+                    created_at=msg.timestamp,
+                )
+            )
+        self._tor.signal_newnym_if_allowed(15.0)
         self._wake_event.set()
 
     # -------------------------------------------------------------------------
-    # Internal Worker
+    # Worker Loop
     # -------------------------------------------------------------------------
+
+    def _get_peer_lock(self, peer: str) -> threading.Lock:
+        with self._lock:
+            lk = self._peer_locks.get(peer)
+            if lk is None:
+                lk = threading.Lock()
+                self._peer_locks[peer] = lk
+            return lk
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -145,68 +186,133 @@ class StoreAndForwardWorker:
                 continue
 
             try:
-                due_messages = self._vault.get_due_pending_messages()
+                due_items = self._vault.get_due_pending_items()
             except Exception:
                 continue
+            if not due_items:
+                continue
 
-            for msg in due_messages:
+            by_peer: dict[str, list[PendingQueueItem]] = {}
+            for item in due_items:
+                by_peer.setdefault(item.peer_onion_address, []).append(item)
+
+            for peer_onion, peer_items in by_peer.items():
                 if self._stop_event.is_set():
                     break
-                if not self._tor.state.is_ready or not self._vault.is_unlocked:
-                    break
-                self._attempt_delivery(msg)
+                with self._get_peer_lock(peer_onion):
+                    for item in peer_items:
+                        if self._stop_event.is_set() or not self._vault.is_unlocked or not self._tor.state.is_ready:
+                            break
+                        delivered = self._deliver_single_item(item)
+                        if not delivered:
+                            # Preserve per-peer FIFO order
+                            break
 
-    def _attempt_delivery(self, msg: Message) -> None:
-        with self._lock:
-            if msg.id in self._in_flight:
-                return
-            self._in_flight.add(msg.id)
+    def _deliver_single_item(self, item: PendingQueueItem) -> bool:
+        socks_port = self._tor.socks_port
+        local_onion = self._tor.onion_address
+        if local_onion is None and self._vault.is_unlocked:
+            ident = self._vault.get_onion_identity()
+            local_onion = ident.onion_address if ident else None
 
+        if socks_port is None or not local_onion:
+            self._schedule_retry_or_fail(item, "Tor SOCKS5 port or local .onion identity unavailable.")
+            return False
+
+        self._vault.mark_message_status_by_uuid(item.message_uuid, MessageStatus.SENDING)
+        self._emit_by_uuid(item.message_uuid)
+
+        attempt_tag = f"{item.peer_onion_address[:8]}-r{item.retry_count}-{int(time.time() * 1000)}"
+
+        # Step 1: Ensure E2EE Double Ratchet session exists (Noise_XX handshake if needed)
+        if not self._e2ee.has_session(item.peer_onion_address):
+            try:
+                self._tor.transport.perform_noise_handshake(
+                    peer_onion=item.peer_onion_address,
+                    socks_port=socks_port,
+                    local_onion=local_onion,
+                    attempt_tag=f"{attempt_tag}-hs",
+                )
+            except Exception as exc:
+                self._maybe_refresh_tor_circuits(exc)
+                self._schedule_retry_or_fail(item, str(exc))
+                return False
+
+        # Step 2: Encrypt ONCE and cache `encrypted_envelope_b64` in SQLCipher before sending
+        envelope_b64 = item.encrypted_envelope_b64
+        if not envelope_b64:
+            try:
+                pt_buf = bytearray(item.plaintext_content.encode("utf-8"))
+                try:
+                    env = self._e2ee.encrypt_message(item.peer_onion_address, pt_buf)
+                finally:
+                    wipe_bytearray(pt_buf)
+                envelope_b64 = CryptoPrimitives.to_base64(env.to_bytes())
+                self._vault.update_pending_encrypted_envelope(item.message_uuid, envelope_b64)
+                self._vault.update_message_crypto_metadata(
+                    message_uuid=item.message_uuid,
+                    ciphertext_preview=build_ciphertext_preview(envelope_b64),
+                    ratchet_number=env.message_number,
+                )
+            except Exception as exc:
+                self._schedule_retry_or_fail(item, f"Encryption failed: {exc}")
+                return False
+
+        # Step 3: Send `TOV1|MSG|...` and await matching `TOV1|ACK|<uuid>`
+        msg_frame = MsgFrame(
+            message_uuid=item.message_uuid,
+            sender_onion=local_onion,
+            timestamp_ms=item.created_at,
+            envelope_b64=envelope_b64,
+        )
         try:
-            if not self._vault.is_unlocked:
-                return
-
-            self._vault.update_message_status(msg.id, MessageStatus.SENDING)
-            msg.status = MessageStatus.SENDING
-            self._emit_update(msg)
-
-            self._tor.send_p2p_message(msg.peer_onion_address, msg.content)
-
-            if self._vault.is_unlocked:
-                self._vault.update_message_status(
-                    message_id=msg.id,
-                    status=MessageStatus.DELIVERED,
-                    retry_count=msg.retry_count,
-                    next_retry_at=0,
-                )
-            msg.status = MessageStatus.DELIVERED
-            msg.next_retry_at = 0
-            self._emit_update(msg)
-
-        except Exception as exc:
-            next_retry_count = msg.retry_count + 1
-            delay_s = compute_backoff_seconds(msg.retry_count)
-            next_retry_at = int((time.time() + delay_s) * 1000)
-
-            if self._vault.is_unlocked:
-                self._vault.update_message_status(
-                    message_id=msg.id,
-                    status=MessageStatus.PENDING,
-                    retry_count=next_retry_count,
-                    next_retry_at=next_retry_at,
-                )
-
-            msg.status = MessageStatus.PENDING
-            msg.retry_count = next_retry_count
-            msg.next_retry_at = next_retry_at
-            self._log(
-                f"Store-and-Forward: delivery failed for #{msg.id} ({exc}). "
-                f"Retry #{next_retry_count} scheduled in {delay_s}s."
+            self._tor.transport.send_encrypted_message_frame(
+                peer_onion=item.peer_onion_address,
+                frame=msg_frame,
+                socks_port=socks_port,
+                attempt_tag=f"{attempt_tag}-msg",
             )
+            self._vault.delete_pending_item(item.message_uuid)
+            self._vault.mark_message_status_by_uuid(item.message_uuid, MessageStatus.DELIVERED, item.retry_count, 0)
+            self._emit_by_uuid(item.message_uuid)
+            return True
+        except Exception as exc:
+            self._maybe_refresh_tor_circuits(exc)
+            self._schedule_retry_or_fail(item, str(exc))
+            return False
+
+    def _maybe_refresh_tor_circuits(self, exc: Exception) -> None:
+        if isinstance(exc, TorSocks5Exception) and exc.is_stale_descriptor_likely:
+            self._tor.signal_newnym_if_allowed(15.0)
+        elif isinstance(exc, (socket.timeout, TimeoutError)):
+            self._tor.signal_newnym_if_allowed(15.0)
+
+    def _schedule_retry_or_fail(self, item: PendingQueueItem, reason: str) -> None:
+        next_retry_count = item.retry_count + 1
+        if next_retry_count >= MAX_RETRIES:
+            self._vault.delete_pending_item(item.message_uuid)
+            self._vault.mark_message_status_by_uuid(item.message_uuid, MessageStatus.FAILED, next_retry_count, 0)
+            self._log(f"E2EE delivery permanently failed for {item.message_uuid[:8]}: {reason}")
+        else:
+            delay_s = compute_backoff_seconds(item.retry_count)
+            jitter_ms = random.randint(0, MAX_JITTER_MS)
+            next_retry_at = int(time.time() * 1000) + (delay_s * 1000) + jitter_ms
+            self._vault.update_pending_retry(item.message_uuid, next_retry_count, next_retry_at, reason)
+            self._vault.mark_message_status_by_uuid(
+                item.message_uuid, MessageStatus.PENDING, next_retry_count, next_retry_at
+            )
+            self._log(
+                f"Store-and-Forward: delivery failed for {item.message_uuid[:8]} ({reason}). "
+                f"Retry {next_retry_count}/{MAX_RETRIES} in ~{delay_s}s."
+            )
+        self._emit_by_uuid(item.message_uuid)
+
+    def _emit_by_uuid(self, message_uuid: str) -> None:
+        if not self._vault.is_unlocked:
+            return
+        msg = self._vault.find_message_by_uuid(message_uuid)
+        if msg is not None:
             self._emit_update(msg)
-        finally:
-            with self._lock:
-                self._in_flight.discard(msg.id)
 
     def _emit_update(self, msg: Message) -> None:
         if self._on_message_updated is not None:

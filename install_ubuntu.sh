@@ -25,7 +25,7 @@ echo "[3/4] Installing Python dependencies..."
 pip install --upgrade pip
 if ! pip install -r requirements.txt; then
     echo "Fallback: installing sqlcipher3 from source against libsqlcipher-dev..."
-    pip install PySide6 argon2-cffi sqlcipher3
+    pip install PySide6 argon2-cffi cryptography sqlcipher3
 fi
 
 echo "[4/4] Creating desktop launcher..."

@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
 )
 
 from toronion.config import UNKNOWN_PEER_ID
+from toronion.crypto.session_manager import SessionInfo
 from toronion.data.models import Contact, Message, MessageStatus
-from toronion.tor.transport import normalize_onion_address
+from toronion.tor.wire_protocol import normalize_onion_address
 from toronion.ui.theme import COLORS, avatar_color_for
 
 
@@ -84,7 +85,8 @@ class ContactRowWidget(QWidget):
 
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
-        name_lbl = QLabel(contact.alias)
+        name_text = f"{contact.alias}  [E2EE]" if contact.has_e2ee_session else contact.alias
+        name_lbl = QLabel(name_text)
         name_lbl.setStyleSheet(
             f"font-weight: 600; font-size: {name_px}px; color: {COLORS['text_primary']}; background: transparent;"
         )
@@ -136,6 +138,7 @@ class MessageBubbleWidget(QWidget):
         message: Message,
         font_size: int = 13,
         compact: bool = False,
+        show_crypto_inspector: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -183,6 +186,17 @@ class MessageBubbleWidget(QWidget):
             f"color: {text_color}; font-size: {font_size}px; background: transparent;"
         )
         b_layout.addWidget(text_lbl)
+
+        if show_crypto_inspector and (message.ratchet_number is not None or message.ciphertext_preview):
+            dr_str = f"DR #{message.ratchet_number}" if message.ratchet_number is not None else "E2EE"
+            ct_str = message.ciphertext_preview or ""
+            insp_lbl = QLabel(f"{dr_str} • CT: {ct_str}")
+            insp_lbl.setStyleSheet(
+                f"font-family: monospace; font-size: {max(9, font_size - 3)}px; "
+                f"color: {meta_color}; background: rgba(0, 0, 0, 0.18); "
+                f"border-radius: 5px; padding: 2px 6px;"
+            )
+            b_layout.addWidget(insp_lbl)
 
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 0)
@@ -373,3 +387,112 @@ class IdentityDialog(QDialog):
     def _copy(text: str, btn: QPushButton) -> None:
         QGuiApplication.clipboard().setText(text)
         btn.setText("Copied ✓")
+
+
+class SafetyNumberDialog(QDialog):
+    """Displays Noise_XX Safety Number, Double Ratchet counters, and Rename/Reset actions."""
+
+    def __init__(
+        self,
+        peer_onion: str,
+        current_alias: str,
+        session_info: SessionInfo | None,
+        on_rename,
+        on_reset_session,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._peer_onion = peer_onion
+        self._on_rename = on_rename
+        self._on_reset_session = on_reset_session
+        self.setWindowTitle("Encryption & Safety Number")
+        self.setMinimumWidth(480)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(12)
+
+        title = QLabel("Noise_XX & Double Ratchet Security")
+        title.setStyleSheet("font-size: 17px; font-weight: 700; background: transparent;")
+        layout.addWidget(title)
+
+        onion_lbl = QLabel(peer_onion)
+        onion_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        onion_lbl.setStyleSheet(
+            f"font-family: monospace; font-size: 11px; color: {COLORS['text_secondary']}; background: transparent;"
+        )
+        layout.addWidget(onion_lbl)
+
+        # Rename Contact row
+        rename_row = QHBoxLayout()
+        self._alias_input = QLineEdit(current_alias)
+        self._alias_input.setPlaceholderText("Local contact name...")
+        rename_row.addWidget(self._alias_input, 1)
+
+        save_name_btn = QPushButton("Rename")
+        save_name_btn.clicked.connect(self._save_name)
+        rename_row.addWidget(save_name_btn)
+        layout.addLayout(rename_row)
+
+        if session_info is not None:
+            status_lbl = QLabel("● Noise_XX Verified • Signal Double Ratchet Active")
+            status_lbl.setStyleSheet(
+                f"color: {COLORS['green']}; font-weight: 700; font-size: 12.5px; background: transparent;"
+            )
+            layout.addWidget(status_lbl)
+
+            groups = session_info.safety_number.split("-")
+            formatted = "  ".join(groups[:4]) + "\n" + "  ".join(groups[4:])
+            fp_box = QLabel(formatted)
+            fp_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fp_box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            fp_box.setStyleSheet(
+                f"font-family: monospace; font-size: 16px; font-weight: 700; letter-spacing: 1px; "
+                f"background-color: {COLORS['bg_deep']}; color: {COLORS['text_primary']}; "
+                f"border: 1px solid {COLORS['border_subtle']}; border-radius: 10px; padding: 14px;"
+            )
+            layout.addWidget(fp_box)
+
+            counters = QLabel(
+                f"Double Ratchet Counters:  Ns: {session_info.send_count}  •  "
+                f"Nr: {session_info.recv_count}  •  PN: {session_info.previous_send_count}  •  "
+                f"Skipped: {session_info.skipped_key_count}\n"
+                f"Peer Static Key: {session_info.peer_static_public_key_b64[:28]}..."
+            )
+            counters.setStyleSheet(
+                f"font-family: monospace; font-size: 11px; color: {COLORS['text_secondary']}; background: transparent;"
+            )
+            layout.addWidget(counters)
+        else:
+            no_sess = QLabel(
+                "No E2EE session established yet. Send a message (or wait for the peer to message you) "
+                "to run the automatic 3-message Noise_XX handshake."
+            )
+            no_sess.setWordWrap(True)
+            no_sess.setStyleSheet(
+                f"color: {COLORS['amber']}; font-size: 12px; background: transparent;"
+            )
+            layout.addWidget(no_sess)
+
+        btn_row = QHBoxLayout()
+        if session_info is not None:
+            reset_btn = QPushButton("Reset E2EE Session")
+            reset_btn.setObjectName("DangerBtn")
+            reset_btn.clicked.connect(self._reset)
+            btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Done")
+        close_btn.setObjectName("PrimaryBtn")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _save_name(self) -> None:
+        new_name = self._alias_input.text().strip()
+        if new_name:
+            self._on_rename(self._peer_onion, new_name)
+            self.accept()
+
+    def _reset(self) -> None:
+        self._on_reset_session(self._peer_onion)
+        self.accept()
