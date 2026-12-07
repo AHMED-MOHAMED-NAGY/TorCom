@@ -8,11 +8,13 @@ from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -234,6 +236,8 @@ class MainWindow(QMainWindow):
         # Contact List
         self._contact_list = QListWidget()
         self._contact_list.itemClicked.connect(self._on_contact_clicked)
+        self._contact_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._contact_list.customContextMenuRequested.connect(self._show_contact_context_menu)
         layout.addWidget(self._contact_list, 1)
 
         return sidebar
@@ -259,6 +263,10 @@ class MainWindow(QMainWindow):
         self._chat_header = QFrame()
         self._chat_header.setObjectName("HeaderBar")
         self._chat_header.setMinimumHeight(60)
+        self._chat_header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._chat_header.customContextMenuRequested.connect(
+            lambda pos: self._show_active_chat_menu_at(self._chat_header.mapToGlobal(pos))
+        )
         h_layout = QHBoxLayout(self._chat_header)
         h_layout.setContentsMargins(14, 8, 14, 8)
         h_layout.setSpacing(10)
@@ -302,6 +310,13 @@ class MainWindow(QMainWindow):
         self._copy_peer_btn.setVisible(False)
         self._copy_peer_btn.clicked.connect(self._copy_active_peer)
         h_layout.addWidget(self._copy_peer_btn)
+
+        self._chat_menu_btn = QPushButton("⋮")
+        self._chat_menu_btn.setObjectName("IconBtn")
+        self._chat_menu_btn.setToolTip("Chat Options (Rename, Clear History, Delete Chat)")
+        self._chat_menu_btn.setVisible(False)
+        self._chat_menu_btn.clicked.connect(self._show_active_chat_menu)
+        h_layout.addWidget(self._chat_menu_btn)
 
         self._self_ping_btn = QPushButton("Self-Ping Test")
         self._self_ping_btn.setToolTip("Send a live test message to your own Tor v3 .onion address")
@@ -356,6 +371,10 @@ class MainWindow(QMainWindow):
 
         self._msg_container = QWidget()
         self._msg_container.setStyleSheet(f"background-color: {COLORS['bg_deep']};")
+        self._msg_container.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._msg_container.customContextMenuRequested.connect(
+            lambda pos: self._show_active_chat_menu_at(self._msg_container.mapToGlobal(pos))
+        )
         self._msg_layout = QVBoxLayout(self._msg_container)
         self._msg_layout.setContentsMargins(0, 12, 0, 12)
         self._msg_layout.setSpacing(4)
@@ -523,6 +542,7 @@ class MainWindow(QMainWindow):
 
             item = QListWidgetItem(self._contact_list)
             row_widget = ContactRowWidget(contact, font_size=self._prefs.clamped_font_size())
+            row_widget.context_menu_requested.connect(self._exec_chat_options_menu)
             item.setSizeHint(row_widget.sizeHint())
             item.setData(Qt.ItemDataRole.UserRole, contact.onion_address)
             self._contact_list.addItem(item)
@@ -559,6 +579,7 @@ class MainWindow(QMainWindow):
             self._copy_peer_btn.setVisible(False)
             self._safety_btn.setVisible(False)
             self._inspector_btn.setVisible(False)
+            self._chat_menu_btn.setVisible(True)
             self._composer_bar.setEnabled(False)
             self._composer.setPlaceholderText(
                 "Add the sender's .onion address via '+ New' to reply..."
@@ -570,6 +591,7 @@ class MainWindow(QMainWindow):
             self._copy_peer_btn.setVisible(True)
             self._safety_btn.setVisible(True)
             self._inspector_btn.setVisible(True)
+            self._chat_menu_btn.setVisible(True)
             self._composer_bar.setEnabled(True)
             self._composer.setPlaceholderText("Write an E2EE Tor v3 message... (Enter to send)")
 
@@ -590,6 +612,7 @@ class MainWindow(QMainWindow):
                 show_crypto_inspector=self._show_crypto_inspector,
             )
             bubble.retry_requested.connect(self._worker.retry_message_now)
+            bubble.delete_requested.connect(self._delete_single_message)
             self._msg_layout.addWidget(bubble)
         QTimer.singleShot(20, self._scroll_to_bottom)
 
@@ -670,6 +693,122 @@ class MainWindow(QMainWindow):
         self._show_crypto_inspector = checked
         if self._active_peer:
             self._load_chat(self._active_peer)
+
+    def _show_active_chat_menu(self) -> None:
+        if not self._active_peer:
+            return
+        pos = self._chat_menu_btn.mapToGlobal(self._chat_menu_btn.rect().bottomLeft())
+        self._exec_chat_options_menu(self._active_peer, pos)
+
+    def _show_active_chat_menu_at(self, global_pos) -> None:
+        if not self._active_peer:
+            return
+        self._exec_chat_options_menu(self._active_peer, global_pos)
+
+    def _show_contact_context_menu(self, pos) -> None:
+        item = self._contact_list.itemAt(pos)
+        if item is None:
+            return
+        peer = item.data(Qt.ItemDataRole.UserRole)
+        if peer:
+            self._exec_chat_options_menu(str(peer), self._contact_list.mapToGlobal(pos))
+
+    def _exec_chat_options_menu(self, peer_onion: str, global_pos) -> None:
+        is_legacy = peer_onion == UNKNOWN_PEER_ID
+        menu = QMenu(self)
+
+        rename_act = None if is_legacy else menu.addAction("Rename Contact...")
+        copy_act = None if is_legacy else menu.addAction("Copy .onion Address")
+        safety_act = None if is_legacy else menu.addAction("Safety Number & E2EE Info...")
+        reset_e2ee_act = None if is_legacy else menu.addAction("Reset E2EE Session")
+        if not is_legacy:
+            menu.addSeparator()
+        clear_act = menu.addAction("Clear Chat Messages")
+        delete_act = menu.addAction("Delete Chat" if is_legacy else "Delete Chat & Contact")
+
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen == rename_act:
+            self._prompt_rename_contact(peer_onion)
+        elif chosen == copy_act:
+            QGuiApplication.clipboard().setText(peer_onion)
+        elif chosen == safety_act:
+            self._open_chat(peer_onion)
+            self._open_safety_dialog()
+        elif chosen == reset_e2ee_act:
+            ans = QMessageBox.question(
+                self,
+                "Reset E2EE Session",
+                "Delete the Double Ratchet session with this peer?\n"
+                "A fresh Noise_XX handshake will run automatically on the next message.",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._reset_peer_session(peer_onion)
+        elif chosen == clear_act:
+            ans = QMessageBox.question(
+                self,
+                "Clear Chat Messages",
+                "Permanently delete all local messages in this chat from onion_vault.db?",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._clear_chat_messages(peer_onion)
+        elif chosen == delete_act:
+            ans = QMessageBox.question(
+                self,
+                "Delete Chat",
+                "Permanently remove this chat, its messages, and its E2EE session from onion_vault.db?",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._delete_chat(peer_onion)
+
+    def _prompt_rename_contact(self, peer_onion: str) -> None:
+        current = peer_onion[:12]
+        for c in self._contacts_cache:
+            if c.onion_address == peer_onion:
+                current = c.alias
+                break
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Contact",
+            f"Enter local display name for:\n{peer_onion[:28]}...",
+            text=current,
+        )
+        if ok and new_name.strip():
+            self._rename_contact(peer_onion, new_name.strip())
+
+    def _clear_chat_messages(self, peer_onion: str) -> None:
+        self._vault.clear_messages_for_peer(peer_onion)
+        self._refresh_pending_badge()
+        self._refresh_contacts()
+        if self._active_peer == peer_onion:
+            self._load_chat(peer_onion)
+
+    def _delete_chat(self, peer_onion: str) -> None:
+        if peer_onion != UNKNOWN_PEER_ID:
+            self._e2ee.delete_session(peer_onion)
+        self._vault.delete_contact(peer_onion, delete_messages=True)
+        if self._active_peer == peer_onion:
+            self._active_peer = None
+            self._clear_messages_view()
+            self._chat_stack.setCurrentIndex(0)
+            self._composer_bar.setEnabled(False)
+            self._copy_peer_btn.setVisible(False)
+            self._safety_btn.setVisible(False)
+            self._inspector_btn.setVisible(False)
+            self._chat_menu_btn.setVisible(False)
+            self._peer_name_lbl.setText("Select a chat")
+            self._peer_onion_lbl.setText("Zero-Knowledge Tor v3 P2P")
+            self._peer_avatar.set_identity("?", "", size=38)
+        self._refresh_pending_badge()
+        self._refresh_contacts()
+
+    def _delete_single_message(self, msg: Message) -> None:
+        self._vault.delete_message(msg.id)
+        self._refresh_pending_badge()
+        self._refresh_contacts()
+        if self._active_peer == msg.peer_onion_address:
+            self._load_chat(msg.peer_onion_address)
 
     def _copy_active_peer(self) -> None:
         if self._active_peer and self._active_peer != UNKNOWN_PEER_ID:

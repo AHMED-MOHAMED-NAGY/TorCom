@@ -553,6 +553,23 @@ class VaultRepository:
             conn.execute("DELETE FROM contacts WHERE onion_address = ?", (onion_address,))
             if delete_messages:
                 conn.execute("DELETE FROM messages WHERE peer_onion_address = ?", (onion_address,))
+                conn.execute("DELETE FROM pending_queue WHERE peer_onion_address = ?", (onion_address,))
+            conn.commit()
+
+    def clear_messages_for_peer(self, peer_onion_address: str) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute("DELETE FROM messages WHERE peer_onion_address = ?", (peer_onion_address,))
+            conn.execute("DELETE FROM pending_queue WHERE peer_onion_address = ?", (peer_onion_address,))
+            conn.commit()
+
+    def delete_message(self, message_id: int) -> None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT message_uuid FROM messages WHERE id = ?", (message_id,)).fetchone()
+            conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+            if row is not None and row[0]:
+                conn.execute("DELETE FROM pending_queue WHERE message_uuid = ?", (row[0],))
             conn.commit()
 
     def get_all_contacts(self) -> list[Contact]:

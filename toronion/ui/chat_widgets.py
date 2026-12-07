@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -64,10 +65,16 @@ class AvatarWidget(QLabel):
 class ContactRowWidget(QWidget):
     """Sidebar conversation list row (Telegram/WhatsApp style)."""
 
+    context_menu_requested = Signal(str, object)  # peer_onion, QPoint (global)
+
     def __init__(self, contact: Contact, font_size: int = 13, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.contact = contact
         self.setStyleSheet("background: transparent;")
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda pos: self.context_menu_requested.emit(self.contact.onion_address, self.mapToGlobal(pos))
+        )
 
         name_px = max(11, min(17, font_size))
         sub_px = max(10, min(14, font_size - 1))
@@ -129,9 +136,10 @@ class ContactRowWidget(QWidget):
 
 
 class MessageBubbleWidget(QWidget):
-    """WhatsApp/Telegram-style chat bubble with delivery status ticks and retry action."""
+    """WhatsApp/Telegram-style chat bubble with delivery status ticks, retry, and context menu."""
 
     retry_requested = Signal(object)  # Message
+    delete_requested = Signal(object)  # Message
 
     def __init__(
         self,
@@ -233,6 +241,19 @@ class MessageBubbleWidget(QWidget):
         outer.addWidget(bubble)
         if not message.is_outgoing:
             outer.addStretch(1)
+
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+    def _show_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        copy_act = menu.addAction("Copy Text")
+        delete_act = menu.addAction("Delete Message")
+        chosen = menu.exec(self.mapToGlobal(pos))
+        if chosen == copy_act:
+            QGuiApplication.clipboard().setText(self.message.content)
+        elif chosen == delete_act:
+            self.delete_requested.emit(self.message)
 
     @staticmethod
     def _status_icon(status: str) -> tuple[str, str]:

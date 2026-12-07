@@ -341,6 +341,29 @@ QCheckBox {{
     spacing: 8px;
     background: transparent;
 }}
+
+QMenu {{
+    background-color: {p["bg_panel"]};
+    color: {p["text_primary"]};
+    border: 1px solid {p["border_subtle"]};
+    border-radius: 8px;
+    padding: 4px;
+}}
+
+QMenu::item {{
+    padding: 6px 18px;
+    border-radius: 5px;
+}}
+
+QMenu::item:selected {{
+    background-color: {p["bg_selected"]};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background: {p["border_subtle"]};
+    margin: 4px 8px;
+}}
 """
 
 
